@@ -1,36 +1,36 @@
-import sys
-import re
-import shutil
-import os 
+import sys 
 import glob
 import gzip
 
 from optparse import OptionParser
 from os import path
-from multiprocessing import Pool, freeze_support
-from Bio import SeqIO
-from Bio.Seq import Seq
-from Bio.SeqIO.QualityIO import FastqGeneralIterator
+
+from pysam import FastxFile, FastxRecord
 
 opts = OptionParser()
 usage = "usage: %prog [options] [inputs] Script to reformat raw sequencing \ndata from CellRanger-ATAC demultiplexing to a format \ncompatible with kite (kallisto|bustools)"
 opts = OptionParser(usage=usage)
 
-opts.add_option("--fastqs", "-f", help="Path of folder created by mkfastq or bcl2fastq; can be comma separated that will be collapsed into one output.")
-opts.add_option("--sample", "-s", help="Prefix of the filenames of FASTQs to select; can be comma separated that will be collapsed into one output")
-opts.add_option("--id", "-o", default = "asap2kite", help="A unique run id, used to name output.")
-opts.add_option("--conjugation", "-j", default = "TotalSeqA", help="String specifying antibody conjugation; either TotalSeqA (default) or TotalSeqB")
-
-opts.add_option("--cores", '-c', default = 4, help="Number of cores for parallel processing. Default = 4.")
-opts.add_option("--nreads", '-n', default = 10000000, help="Maximum number of reads to process in one iteration. Decrease this if in a low memory environment (e.g. laptop). Default = 10,000,000.")
-opts.add_option("--no-rc-R2", '-r', action="store_true", default = False, help="By default, the reverse complement of R2 (barcode) is performed (when sequencing with, for example, the NextSeq). Throw this flag to keep R2 as is-- no reverse complement (rc).")
+opts.add_option(
+	"--fastqs", "-f",
+	help="Path of folder created by mkfastq or bcl2fastq; can be comma separated that will be collapsed into one output.")
+opts.add_option(
+	"--sample", "-s",
+	help="Prefix of the filenames of FASTQs to select; can be comma separated that will be collapsed into one output")
+opts.add_option(
+	"--id", "-o", default = "asap2kite",
+	help="A unique run id, used to name output.")
+opts.add_option(
+	"--conjugation", "-j", default = "TotalSeqA", choices = ['TotalSeqA', 'TotalSeqB'],
+	help="String specifying antibody conjugation; either TotalSeqA (default) or TotalSeqB")
+opts.add_option(
+	"--no-rc-R2", '-r', action="store_true", default = False,
+	help="By default, the reverse complement of R2 (barcode) is performed (when sequencing with, for example, the NextSeq). Throw this flag to keep R2 as is-- no reverse complement (rc).")
 options, arguments = opts.parse_args()
 
 folder_of_fastqs = options.fastqs
 sample_name = options.sample
 out = options.id
-n_cpu = int(options.cores)
-n_reads= int(options.nreads)
 rc_R2 = not (options.no_rc_R2)
 conjugation = options.conjugation
 print("\nASAP-to-kite, version 2\n")
@@ -97,47 +97,74 @@ def batch_iterator(iterator, batch_size):
 		if batch:
 			yield batch
 
-# Reformat read for export
-def formatRead(title, sequence, quality):
-	return("@%s\n%s\n+\n%s\n" % (title, sequence, quality))
 
-def asap_to_kite_v1(trio):
-	listRead1 = trio[0]; listRead2 = trio[1]; listRead3 = trio[2]
-	
-	# Parse aspects of existing read
-	title1 = listRead1[0]; sequence1 = listRead1[1]; quality1 = listRead1[2]
-	title2 = listRead2[0]; sequence2 = listRead2[1]; quality2 = listRead2[2]
-	title3 = listRead3[0]; sequence3 = listRead3[1]; quality3 = listRead3[2]
-	
-	# process R2
-	if(rc_R2):
-		# Update sequence with reverse complement
-		bio_r2 = str(Seq(sequence2).reverse_complement())
-		sequence2 = bio_r2
-		
-		# update the quality
-		quality2 = quality2[::-1]
-	
-	# Recombine attributes based on conjugation logic
-	if(conjugation == "TotalSeqA"):
-		new_sequence1 = sequence2 + sequence1[0:10]
-		new_sequence2 = sequence3
-	
-		new_quality1 = quality2 + quality1[0:10]
-		new_quality2 = quality3
-		
-	elif(conjugation == "TotalSeqB"):
-		new_sequence1 = sequence2 + sequence3[0:10] + sequence3[25:34]
-		new_sequence2 = sequence3[10:25]
-	
-		new_quality1 = quality2 + quality3[0:10] + quality3[25:34]
-		new_quality2 = quality3[10:25]
-	
-	# Prepare reads for exporting
-	out_fq1 = formatRead(title1, new_sequence1, new_quality1)
-	out_fq2 = formatRead(title2, new_sequence2, new_quality2)
-	
-	return([[out_fq1, out_fq2]])
+def asap_to_kite_pysam(
+	R1file: str, R2file: str, R3file: str,
+	outfq1file: str, outfq2file: str,
+	conjugation: str, rc_r2: bool):
+	old_chars = "ACGT"
+	replace_chars = "TGCA"
+	tab = str.maketrans(old_chars,replace_chars)
+	r1_write_str = []
+	r2_write_str = []
+	match conjugation:
+		case 'TotalSeqB':
+			with(
+				FastxFile(R2file) as in_r2_fh,
+				FastxFile(R3file) as in_r3_fh):
+					for one_r2, one_r3 in zip(in_r2_fh, in_r3_fh):
+						if one_r2.name == one_r3.name:
+							if rc_r2 is True:
+								out_r1_fxr = FastxRecord(
+									name=one_r2.name,
+									quality=one_r2.quality[::-1] + one_r3.quality[0:10] + one_r3.quality[25:35],
+									sequence=
+										one_r2.sequence.translate(tab)[::-1] + one_r3.sequence[0:10] + one_r3.sequence[25:34])
+							else:
+								out_r1_fxr = FastxRecord(
+									name=one_r2.name,
+									quality=one_r2.quality + one_r3.quality[25:35],
+									sequence=
+										one_r2.sequence + one_r3.sequence[25:35])
+							out_r2_fxr = FastxRecord(
+								name=one_r2.name,
+								quality=one_r3.quality[10:25],
+								sequence=one_r3.sequence[10:25]
+							)
+							r1_write_str.append(str(out_r1_fxr))
+							r2_write_str.append(str(out_r2_fxr))
+						else:
+							raise ValueError
+		case 'TotalSeqA':
+			with(
+				FastxFile(R1file) as in_r1_fh,
+				FastxFile(R2file) as in_r2_fh,
+				FastxFile(R3file) as in_r3_fh):
+					for one_r1 , one_r2, one_r3 in zip(in_r1_fh, in_r2_fh, in_r3_fh):
+						if ((one_r2.name == one_r1.name) and (one_r1.name == one_r3.name)):
+							if rc_r2 is True:
+								out_r1_fxr = FastxRecord(
+									name=one_r2.name,
+									quality=one_r2.quality[::-1] + one_r1.quality[0:10],
+									sequence=one_r2.sequence.translate(tab)[::-1] + one_r1.sequence[0:10]
+								)
+							else:
+								out_r1_fxr = FastxRecord(
+									name=one_r2.name,
+									quality=one_r2.quality + one_r1.quality[0:10],
+									sequence=one_r2.sequence + one_r1.sequence[0:10]
+								)
+							out_r2_fxr = one_r3
+							r1_write_str.append(str(out_r1_fxr))
+							r2_write_str.append(str(out_r2_fxr))
+						else:
+							raise ValueError
+	with(
+		gzip.open(outfq1file, 'at') as out_r1_fh,
+		gzip.open(outfq2file, 'at') as out_r2_fh
+	):
+		out_r1_fh.writelines([a + "\n" for a in r1_write_str])
+		out_r2_fh.writelines([a + "\n" for a in r2_write_str])
 
 # Main loop -- process input reads and write out the processed fastq files
 print("\nProcessing these fastq samples: ")
@@ -146,27 +173,13 @@ for r in R1s_for_analysis:
 
 outfq1file = out + "_R1.fastq.gz"
 outfq2file = out + "_R2.fastq.gz"
-with gzip.open(outfq1file, "wt") as out_f1:
-	with gzip.open(outfq2file, "wt") as out_f2:
-		for R1file in R1s_for_analysis:
-			R2file = R1file.replace("_R1_001.fastq.gz", "_R2_001.fastq.gz")
-			R3file = R1file.replace("_R1_001.fastq.gz", "_R3_001.fastq.gz")
-		
-			# Read in fastq in chunks the size of the maximum user tolerated number
-			it1 = batch_iterator(FastqGeneralIterator(gzip.open(R1file, "rt")), n_reads)
-			it2 = batch_iterator(FastqGeneralIterator(gzip.open(R2file, "rt")), n_reads)
-			it3 = batch_iterator(FastqGeneralIterator(gzip.open(R3file, "rt")), n_reads)
-		
-			for i, batch_R1 in enumerate(it1):
-				batch_R2 = it2.__next__()
-				batch_R3 = it3.__next__()
-			
-				pool = Pool(processes=n_cpu)
-				pm = pool.map(asap_to_kite_v1, zip(batch_R1, batch_R2, batch_R3))
-				pool.close()
-				
-				# process and write out
-				fq_data = list(map(''.join, zip(*[item.pop(0) for item in pm])))
-				out_f1.writelines(fq_data[0])
-				out_f2.writelines(fq_data[1])
+for R1file in R1s_for_analysis:
+	R2file = R1file.replace("_R1_001.fastq.gz", "_R2_001.fastq.gz")
+	R3file = R1file.replace("_R1_001.fastq.gz", "_R3_001.fastq.gz")
+
+	asap_to_kite_pysam(
+		R1file = R1file, R2file = R2file, R3file = R3file,
+		outfq1file = outfq1file, outfq2file = outfq2file,
+		conjugation = conjugation, rc_r2 = rc_R2
+	)
 print("\nDone!\n")
